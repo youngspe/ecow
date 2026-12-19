@@ -10,6 +10,8 @@ use core::mem::{self, ManuallyDrop};
 use core::ops::{Deref, RangeBounds};
 use core::ptr;
 
+use crate::vec::raw::RawEcoVec;
+
 use super::EcoVec;
 
 /// An economical byte buffer with inline storage and clone-on-write semantics.
@@ -236,7 +238,7 @@ impl EcoBytes {
         match self.variant_mut() {
             VariantMut::Inline(inline) => {
                 if inline.push(byte).is_err() {
-                    let capacity = EcoVec::<u8>::amortized_cap(inline.len(), 1, LIMIT);
+                    let capacity = RawEcoVec::<u8>::amortized_cap(inline.len(), 1, LIMIT);
                     let mut eco = EcoVec::with_capacity(capacity);
                     eco.extend_from_byte_slice(inline.as_slice());
                     eco.push(byte);
@@ -273,7 +275,7 @@ impl EcoBytes {
         match self.variant_mut() {
             VariantMut::Inline(inline) => {
                 if inline.insert(index, byte).is_err() {
-                    let capacity = EcoVec::<u8>::amortized_cap(inline.len(), 1, LIMIT);
+                    let capacity = RawEcoVec::<u8>::amortized_cap(inline.len(), 1, LIMIT);
                     let mut eco = EcoVec::with_capacity(capacity);
                     eco.extend_from_byte_slice(inline.as_slice());
                     eco.insert(index, byte);
@@ -392,7 +394,7 @@ impl EcoBytes {
             VariantMut::Inline(inline) => {
                 if additional > LIMIT - inline.len() {
                     let capacity =
-                        EcoVec::<u8>::amortized_cap(inline.len(), additional, LIMIT);
+                        RawEcoVec::<u8>::amortized_cap(inline.len(), additional, LIMIT);
                     let mut eco = EcoVec::with_capacity(capacity);
                     eco.extend_from_byte_slice(inline.as_slice());
                     *self = Self::from_eco(eco);
