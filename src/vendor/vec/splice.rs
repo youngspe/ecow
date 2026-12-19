@@ -8,7 +8,7 @@ use core::slice;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use crate::EcoVec;
+use crate::vec::raw::RawEcoVec;
 
 use super::Drain;
 
@@ -128,7 +128,7 @@ impl<T> Drain<'_, T> {
         let len = self.tail_start + self.tail_len;
         let capacity = vec.capacity();
         if additional > capacity - len {
-            let target = EcoVec::<T>::amortized_cap(len, additional, capacity);
+            let target = RawEcoVec::<T>::amortized_cap(len, additional, capacity);
 
             // Safety
             // - The invariant of `vec` says that the ref count is `1`.

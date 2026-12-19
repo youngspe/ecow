@@ -1,12 +1,15 @@
+use core::borrow::{Borrow, BorrowMut};
+use core::cmp::Ordering;
 use core::fmt::{self, Debug, Formatter};
 use core::hash::{Hash, Hasher};
-use core::mem::ManuallyDrop;
+use core::mem::{self, ManuallyDrop};
 use core::ops::{Deref, DerefMut, Range, RangeBounds};
 use core::ptr::{self, NonNull};
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use crate::vec::raw::RawEcoVec;
 use crate::vec::{Drain, Splice};
 use crate::vendor::slice;
 use crate::{vec::out_of_bounds, EcoVec};
@@ -19,7 +22,7 @@ use crate::{vec::out_of_bounds, EcoVec};
 /// ```
 #[macro_export]
 macro_rules! unique_eco_vec {
-    () => { $crate::EcoVec::new() };
+    () => { $crate::vec::UniqueEcoVec::new() };
     ($elem:expr; $n:expr) => { $crate::vec::UniqueEcoVec::from_elem($elem, $n) };
     ($($value:expr),+ $(,)?) => { $crate::vec::UniqueEcoVec::from([$($value),+]) };
 }
@@ -30,10 +33,9 @@ macro_rules! unique_eco_vec {
 /// It can be mutated more efficiently than `EcoVec` because mutations do not
 /// perform atomic operations.
 #[repr(transparent)]
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct UniqueEcoVec<T> {
-    /// This `EcoVec` must always have a reference count of `1`.
-    inner: ManuallyDrop<EcoVec<T>>,
+    /// This `RawEcoVec` must always have a reference count of `1`.
+    raw: RawEcoVec<T>,
 }
 
 impl<T> UniqueEcoVec<T> {
@@ -42,22 +44,54 @@ impl<T> UniqueEcoVec<T> {
     /// This does not allocate.
     #[inline]
     pub const fn new() -> Self {
+        let raw = RawEcoVec::new();
         // Safety:
-        // `inner` must be unique because it was just created.
-        unsafe { EcoVec::new().into_unique_unchecked() }
+        // `raw` must be unique because it was just created.
+        unsafe { Self::from_raw(raw) }
     }
 
+    /// Creates a `UniqueEcoVec<T>` from a [`RawEcoVec<T>`].
+    ///
+    /// # Safety
+    ///
+    /// - The reference count must be `1`.
     #[inline]
-    pub(crate) const unsafe fn new_unchecked(inner: EcoVec<T>) -> Self {
-        Self { inner: ManuallyDrop::new(inner) }
+    pub(crate) const unsafe fn from_raw(raw: RawEcoVec<T>) -> Self {
+        // Safety: the reference count is `1` as a safety invariant.
+        Self { raw }
+    }
+
+    /// # Safety
+    ///
+    /// - The reference count must be `1`.
+    #[inline]
+    pub(crate) const unsafe fn from_raw_ref_mut(raw: &mut RawEcoVec<T>) -> &mut Self {
+        // Safety:
+        // - `UniqueEcoVec` is `repr(transparent)`, so the pointer cast is
+        //   valid.
+        // - The reference count is 1 as a safety invariant.
+        unsafe { &mut *(raw as *mut RawEcoVec<T> as *mut UniqueEcoVec<T>) }
+    }
+
+    // Returns a mutable reference to the underlying [`RawEcoVec<T>`].
+    #[inline]
+    pub(crate) const fn into_raw(self) -> RawEcoVec<T> {
+        // We can't take `raw` directly because of the `Drop` impl, so transmute
+        unsafe {
+            // Safety:
+            // - This type is `repr(transparent)`, so layout is the same as
+            //   `self.raw`.
+            mem::transmute::<Self, RawEcoVec<T>>(self)
+        }
     }
 
     /// Creates a new, empty vector with at least the specified capacity.
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
+        let raw = RawEcoVec::with_capacity(capacity);
         // Safety:
-        // `inner` must be unique because it was just created.
-        unsafe { EcoVec::with_capacity(capacity).into_unique_unchecked() }
+        // `raw` must be unique because it was just created.
+        unsafe { Self::from_raw(raw) }
     }
 
     /// Creates a new vector with `n` copies of `value`.
@@ -68,7 +102,7 @@ impl<T> UniqueEcoVec<T> {
         let mut vec = Self::with_capacity(n);
         for _ in 0..n {
             // Safety: we just called `EcoVec::with_capacity()`
-            unsafe { vec.inner.push_unchecked(value.clone()) }
+            unsafe { vec.raw.push(value.clone()) }
         }
         vec
     }
@@ -78,8 +112,13 @@ impl<T> UniqueEcoVec<T> {
     /// Guarantees that the resulting vector has space for `additional`
     /// more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let capacity = self.inner.capacity();
-        let target = self.inner.reserve_target(capacity, additional);
+        let len = self.raw.len();
+        let capacity = self.raw.capacity();
+        let target = if additional > capacity - len {
+            RawEcoVec::<T>::amortized_cap(len, additional, capacity)
+        } else {
+            capacity
+        };
 
         if target > capacity {
             unsafe {
@@ -87,7 +126,7 @@ impl<T> UniqueEcoVec<T> {
                 // - The reference count is `1` because of `make_unique`.
                 // - The `target` capacity is greater than the current capacity
                 //   because `additional > 0`.
-                self.inner.grow(target);
+                self.raw.grow(target);
             }
         }
     }
@@ -95,14 +134,14 @@ impl<T> UniqueEcoVec<T> {
     /// Adds a value at the end of the vector.
     #[inline]
     pub fn push(&mut self, value: T) {
-        self.reserve((self.inner.len == self.inner.capacity()) as usize);
+        self.reserve((self.raw.len() == self.raw.capacity()) as usize);
 
         unsafe {
             // Safety:
             // - The `reserve` call ensures that the length is less than the
             //   capacity.
             // - The reference count is `1` as an invariant of this type.
-            self.inner.push_unchecked(value);
+            self.raw.push(value);
         }
     }
 
@@ -110,7 +149,7 @@ impl<T> UniqueEcoVec<T> {
     /// vector is empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        if self.inner.is_empty() {
+        if self.raw.len() == 0 {
             return None;
         }
 
@@ -118,7 +157,7 @@ impl<T> UniqueEcoVec<T> {
             // Safety:
             // - This is not empty because `is_empty` returned `false`.
             // - The reference count is `1` as an invariant of this type.
-            Some(self.inner.pop_unchecked())
+            Some(self.raw.pop())
         }
     }
 
@@ -128,18 +167,18 @@ impl<T> UniqueEcoVec<T> {
     /// Panics if `index > len`.
     #[inline]
     pub fn insert(&mut self, index: usize, value: T) {
-        if index > self.inner.len {
-            out_of_bounds(index, self.inner.len);
+        if index > self.raw.len() {
+            out_of_bounds(index, self.raw.len());
         }
 
-        self.reserve((self.inner.len == self.inner.capacity()) as usize);
+        self.reserve((self.raw.len() == self.raw.capacity()) as usize);
 
         unsafe {
             // Safety:
             // - Due to the bounds check above, `index <= len`
             // - Due to the reserve check, `len < capacity`.
             // - The reference count is `1` as an invariant of this type.
-            self.inner.insert_unchecked(index, value);
+            self.raw.insert(index, value);
         }
     }
 
@@ -150,13 +189,13 @@ impl<T> UniqueEcoVec<T> {
     ///
     /// Panics if `index >= len`.
     pub fn remove(&mut self, index: usize) -> T {
-        if index >= self.inner.len {
-            out_of_bounds(index, self.inner.len);
+        if index >= self.raw.len() {
+            out_of_bounds(index, self.raw.len());
         }
 
         // Safety:
         // - The reference count is `1` as an invariant of this type.
-        unsafe { self.inner.remove_unchecked(index) }
+        unsafe { self.raw.remove(index) }
     }
 
     /// Retains only the elements specified by the predicate.
@@ -166,7 +205,7 @@ impl<T> UniqueEcoVec<T> {
     {
         // Modified from: https://github.com/servo/rust-smallvec
         // Copyright (c) 2018 The Servo Project Developers
-        let len = self.inner.len;
+        let len = self.raw.len();
         let values = self.as_mut_slice();
 
         let mut del = 0;
@@ -186,25 +225,19 @@ impl<T> UniqueEcoVec<T> {
     /// Converts this vector into a reference-counted [`EcoVec<T>`].
     #[inline]
     pub fn share(self) -> EcoVec<T> {
-        let mut this = ManuallyDrop::new(self);
-        unsafe {
-            // Safety:
-            // `self` has already been moved into a `ManuallyDrop`, so the
-            // destructor won't run and drop `inner` a second time.
-            ManuallyDrop::take(&mut this.inner)
-        }
+        EcoVec::from_raw(self.into_raw())
     }
 
     /// Returns `true` if the vector contains no elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.len == 0
+        self.raw.len() == 0
     }
 
     /// The number of elements in the vector.
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len
+        self.raw.len()
     }
 
     /// How many elements the vector's backing allocation can hold.
@@ -213,13 +246,13 @@ impl<T> UniqueEcoVec<T> {
     /// allocate if the reference count is larger than one.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.raw.capacity()
     }
 
     /// Extracts a slice containing the entire vector.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        self.inner.as_slice()
+        self.raw.as_slice()
     }
 
     /// Extracts a mutable slice containing the entire vector.
@@ -227,8 +260,7 @@ impl<T> UniqueEcoVec<T> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // Safety:
         // - The reference count is `1` as an invariant of this type.
-        // - For more details, see `EcoVec::as_slice()`.
-        unsafe { core::slice::from_raw_parts_mut(self.inner.data_mut(), self.inner.len) }
+        self.raw.as_mut_slice()
     }
 
     /// Removes all values from the vector.
@@ -236,7 +268,7 @@ impl<T> UniqueEcoVec<T> {
         unsafe {
             // Safety:
             // - The reference count is `1` as an invariant of this type.
-            self.inner.clear_unchecked();
+            self.raw.clear();
         }
     }
 
@@ -248,6 +280,36 @@ impl<T> UniqueEcoVec<T> {
         unsafe {
             // Safety: Slice's Iter implements `TrustedLen`.
             self.extend_from_trusted(slice.iter().cloned());
+        }
+    }
+
+    /// Pushes all elements in an array to the vector.
+    pub fn extend_from_array<const N: usize>(&mut self, array: [T; N]) {
+        if array.is_empty() {
+            return;
+        }
+
+        let array_len = array.len();
+        let len = self.raw.len();
+
+        self.reserve(array_len);
+
+        let mut array = ManuallyDrop::new(array);
+
+        unsafe {
+            // Safety:
+            // - The pointer returned by `data()` is valid for `capacity` writes
+            //   and len < capacity
+            let dst = self.raw.data_mut().add(len);
+
+            // Safety:
+            // - We'll never access `array` again, and it's in a ManuallyDrop,
+            //   so the elements won't get dropped.
+            // - The allocation is valid for at least `array_len` more elements
+            //   due to `reserve()`.
+            ptr::copy_nonoverlapping(array.as_mut_ptr(), dst, array_len);
+
+            self.raw.set_len(len + array_len);
         }
     }
 
@@ -277,7 +339,7 @@ impl<T> UniqueEcoVec<T> {
             // - `self.len < self.capacity()` because we reserved space for
             //   `iter.len()` more elements.
             unsafe {
-                self.inner.push_unchecked(value);
+                self.raw.push(value);
             }
         }
     }
@@ -307,11 +369,13 @@ impl<T> UniqueEcoVec<T> {
 
         unsafe {
             // set self.vec length's to start, to be safe in case Drain is leaked
-            self.inner.len = start;
-            let range_slice = core::slice::from_raw_parts(
-                self.inner.ptr.as_ptr().add(start),
-                end - start,
-            );
+            // Safety:
+            // - `start` is less than `len` (due to `slice::range`), which is
+            //   always less than or equal to the capacity.
+            self.raw.set_len(start);
+
+            let range_slice =
+                core::slice::from_raw_parts(self.raw.data().add(start), end - start);
             Drain {
                 tail_start: end,
                 tail_len: len - end,
@@ -346,25 +410,33 @@ impl<T> UniqueEcoVec<T> {
     /// - `new_len` must be less than or equal to [`Self::capacity()`].
     /// - The elements at `old_len..new_len` must be initialized.
     pub(crate) unsafe fn set_len(&mut self, new_len: usize) {
-        self.inner.len = new_len;
+        // Safety:
+        // - `new_len <= capacity` as a safety invariant
+        // - elements at `old_len..new_len` are initialized as a safety
+        //   invariant
+        self.raw.set_len(new_len)
     }
 
     /// Returns a raw pointer to the vector's buffer, or a dangling raw pointer
     /// valid for zero sized reads if the vector didn't allocate.
     pub(crate) fn as_ptr(&self) -> *const T {
-        self.inner.ptr.as_ptr()
+        self.raw.data()
     }
 
     /// Returns a raw mutable pointer to the vector's buffer, or a dangling
     /// raw pointer valid for zero sized reads if the vector didn't allocate.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
-        self.inner.ptr.as_ptr()
+        unsafe {
+            // Safety:
+            // - The reference count is `1` as an invariant of this type.
+            self.raw.data_mut()
+        }
     }
 
     /// Shortens the vector, keeping the first `target` elements and dropping
     /// the rest.
     pub fn truncate(&mut self, target: usize) {
-        if target >= self.inner.len {
+        if target >= self.raw.len() {
             return;
         }
 
@@ -378,14 +450,13 @@ impl<T> UniqueEcoVec<T> {
     /// # Safety
     ///
     /// May only be called if:
-    /// - the reference count is `1`, and
     /// - `target < len` (i.e., this methods shrinks, it doesn't grow).
     pub(crate) unsafe fn truncate_unchecked(&mut self, target: usize) {
-        let rest = self.inner.len - target;
+        let rest = self.raw.len() - target;
         unsafe {
             // Safety:
             // - Since `target < len`, we maintain `len <= capacity`.
-            self.inner.len = target;
+            self.raw.set_len(target);
 
             // Safety:
             // - The reference count is `1` as an invariant of this type.
@@ -394,7 +465,7 @@ impl<T> UniqueEcoVec<T> {
             // - We have the invariant `len <= capacity`.
             // - Thus, `data_mut() + target` is valid for `len - target` writes.
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                self.inner.data_mut().add(target),
+                self.raw.data_mut().add(target),
                 rest,
             ));
         }
@@ -404,26 +475,84 @@ impl<T> UniqueEcoVec<T> {
     ///
     /// May only be called if:
     /// - `target > capacity` (i.e., this methods grows, it doesn't shrink).
+    #[inline]
     pub(crate) unsafe fn grow(&mut self, target: usize) {
         // Safety:
-        // -
-        unsafe { self.inner.grow(target) }
+        // - `target > capacity` as a safety invariant
+        // - The reference count is `1` as an invariant of this type.
+        unsafe { self.raw.grow(target) }
+    }
+}
+
+impl UniqueEcoVec<u8> {
+    /// Copies from a byte slice.
+    #[inline]
+    pub(crate) fn extend_from_byte_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+
+        self.reserve(bytes.len());
+
+        unsafe {
+            // Safety:
+            // - The source slice is valid for `bytes.len()` reads.
+            // - The destination is valid for `bytes.len()` more writes due to
+            //   the `reserve` call.
+            // - The two ranges are non-overlapping because we hold a mutable
+            //   reference to `self` and an immutable one to `bytes`.
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.raw.data_mut().add(self.raw.len()),
+                bytes.len(),
+            );
+            self.raw.set_len(self.raw.len() + bytes.len());
+        }
     }
 }
 
 impl<T> Drop for UniqueEcoVec<T> {
+    #[inline]
     fn drop(&mut self) {
-        // Replace the default drop behavior for `EcoVec` to avoid an atomic
-        // operation.
+        if !self.raw.is_allocated() {
+            return;
+        }
 
         unsafe {
             // Safety:
-            // - We've already checked the reference count to ensure there are
-            //   no other references.
+            // - The reference count is zero as an invariant of the type.
             // - This is the last usage of the vector in the drop impl.
             // - It's undefined behavior to reference this after dropping.
-            self.inner.drop_and_dealloc();
+            self.raw.destroy();
         }
+    }
+}
+
+impl<T> Borrow<[T]> for UniqueEcoVec<T> {
+    #[inline]
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> BorrowMut<[T]> for UniqueEcoVec<T> {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> AsRef<[T]> for UniqueEcoVec<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> AsMut<[T]> for UniqueEcoVec<T> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
     }
 }
 
@@ -444,7 +573,7 @@ impl<T> Deref for UniqueEcoVec<T> {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.inner.as_slice()
+        self.raw.as_slice()
     }
 }
 
@@ -498,7 +627,7 @@ impl<T> IntoIterator for UniqueEcoVec<T> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        UniqueIntoIter { front: 0, back: self.inner.len, vec: self }
+        UniqueIntoIter { front: 0, back: self.raw.len(), vec: self }
     }
 }
 
@@ -522,6 +651,7 @@ impl<T> Extend<T> for UniqueEcoVec<T> {
 
 impl<T: Clone> Clone for UniqueEcoVec<T> {
     /// Unlike [`EcoVec`], cloning copies all elements into a new allocation.
+    #[inline]
     fn clone(&self) -> Self {
         self.as_slice().into()
     }
@@ -553,7 +683,7 @@ impl<T> UniqueIntoIter<T> {
             //   `back - front` reads.
             // - For more details, see `EcoVec::as_slice`.
             core::slice::from_raw_parts(
-                self.vec.inner.data().add(self.front),
+                self.vec.raw.data().add(self.front),
                 self.back - self.front,
             )
         }
@@ -573,7 +703,7 @@ impl<T> Iterator for UniqueIntoIter<T> {
             // - We know that `prev < self.back <= len`.
             // - We take ownership of the value and don't drop it again
             //   in our drop impl.
-            unsafe { ptr::read(self.vec.inner.data().add(prev)) }
+            unsafe { ptr::read(self.vec.raw.data().add(prev)) }
         })
     }
 
@@ -589,6 +719,22 @@ impl<T> Iterator for UniqueIntoIter<T> {
     }
 }
 
+impl<T: Clone> DoubleEndedIterator for UniqueIntoIter<T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        (self.back > self.front).then(|| {
+            self.back -= 1;
+            // Safety:
+            // - We have unique ownership over the underlying allocation.
+            // - The pointer returned by `data()` is valid for `len` reads.
+            // - We know that `self.back < len` at this point.
+            // - We take ownership of the value and don't drop it again
+            //   in our drop impl.
+            unsafe { ptr::read(self.vec.raw.data().add(self.back)) }
+        })
+    }
+}
+
 impl<T> ExactSizeIterator for UniqueIntoIter<T> {
     #[inline]
     fn len(&self) -> usize {
@@ -598,17 +744,17 @@ impl<T> ExactSizeIterator for UniqueIntoIter<T> {
 
 impl<T> Drop for UniqueIntoIter<T> {
     fn drop(&mut self) {
-        if !self.vec.inner.is_allocated() {
+        if !self.vec.raw.is_allocated() {
             return;
         }
 
         // Safety:
         // We have unique ownership over the underlying allocation.
         unsafe {
-            // Safety:
             // Set len to zero before dropping to prevent double dropping in
             // EcoVec's drop impl in case of panic.
-            self.vec.inner.len = 0;
+            // Safety: 0 is less than or equal to capacity.
+            self.vec.raw.set_len(0);
 
             // Safety:
             // - The elements in `..self.front` and `self.back..` have
@@ -616,7 +762,7 @@ impl<T> Drop for UniqueIntoIter<T> {
             //   the elements that remain in the middle.
             // - For details about the slicing, see `Self::as_slice()`.
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                self.vec.inner.data_mut().add(self.front),
+                self.vec.raw.data_mut().add(self.front),
                 self.back - self.front,
             ));
         }
@@ -626,7 +772,7 @@ impl<T> Drop for UniqueIntoIter<T> {
 impl<T: Debug> Debug for UniqueIntoIter<T> {
     #[inline]
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+        f.debug_tuple("UniqueIntoIter").field(&self.as_slice()).finish()
     }
 }
 
@@ -655,31 +801,160 @@ impl<T: Clone> From<&[T]> for UniqueEcoVec<T> {
 impl<T, const N: usize> From<[T; N]> for UniqueEcoVec<T> {
     fn from(value: [T; N]) -> Self {
         let mut vec = Self::new();
-        unsafe {
-            // Safety: Array's IntoIter implements `TrustedLen`.
-            vec.extend_from_trusted(value);
-        }
+        vec.extend_from_array(value);
         vec
     }
 }
 
 impl<T> From<Vec<T>> for UniqueEcoVec<T> {
-    fn from(value: Vec<T>) -> Self {
-        // Safety:
-        // `inner` must be unique because it was just created.
-        unsafe { EcoVec::from(value).into_unique_unchecked() }
+    fn from(mut other: Vec<T>) -> Self {
+        let len = other.len();
+        let mut vec = Self::with_capacity(len);
+
+        unsafe {
+            // Disables dropping of individual `Vec` items that will be moved
+            // into the `EcoVec`.
+            //
+            // Safety: 0 is less than or equal to capacity.
+            other.set_len(0);
+
+            // Safety:
+            // - The source vector is valid for `len` reads.
+            // - The destination is valid for `len` writes due to the
+            //   `Self::with_capacity(len)` call.
+            // - The source and destination are non-overlapping because we just
+            //   allocated the destination.
+            ptr::copy_nonoverlapping(other.as_ptr(), vec.raw.data_mut(), len);
+
+            // Sets the correct length, and thereby also enables dropping of the
+            // individual items that have been moved into the `EcoVec`.
+            // There is no possiblity of double dropping because we've already
+            // set the length of the original `Vec` to 0 before copying.
+            // Safety:
+            // - `len <= capacity` thanks to `with_capacity`.
+            // - The first `len` elements are valid because they were just moved
+            //   from the Vec.
+            vec.raw.set_len(len);
+        }
+        vec
+    }
+}
+
+impl<T, const N: usize> TryFrom<UniqueEcoVec<T>> for [T; N] {
+    type Error = UniqueEcoVec<T>;
+
+    fn try_from(mut vec: UniqueEcoVec<T>) -> Result<Self, Self::Error> {
+        if vec.len() != N {
+            return Err(vec);
+        }
+
+        unsafe {
+            // Set the length to zero to prevent double drop.
+            // Safety:
+            // - `0 <= capacity` because it's zero.
+            // - The first zero elements are obviously valid.
+            vec.raw.set_len(0);
+
+            // Safety:
+            // - We have unique ownership over the underlying allocation.
+            // - The pointer returned by `data()` is valid for `N` reads.
+            // - We take ownership of the value and don't drop it again
+            //   in our drop impl.
+            Ok(ptr::read(vec.raw.data() as *const [T; N]))
+        }
+    }
+}
+
+impl<T: Eq> Eq for UniqueEcoVec<T> {}
+
+impl<T: PartialEq> PartialEq for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<EcoVec<T>> for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &EcoVec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<RawEcoVec<T>> for EcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &RawEcoVec<T>) -> bool {
+        self.as_slice() == other.as_slice()
     }
 }
 
 impl<T: PartialEq> PartialEq<[T]> for UniqueEcoVec<T> {
+    #[inline]
     fn eq(&self, other: &[T]) -> bool {
         self.as_slice() == other
     }
 }
 
+impl<T: PartialEq> PartialEq<&[T]> for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &&[T]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &[T; N]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &&[T; N]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for UniqueEcoVec<T> {
+    #[inline]
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other
+    }
+}
+
 impl<T: PartialEq> PartialEq<UniqueEcoVec<T>> for [T] {
+    #[inline]
     fn eq(&self, other: &UniqueEcoVec<T>) -> bool {
         self == other.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<UniqueEcoVec<T>> for [T; N] {
+    #[inline]
+    fn eq(&self, other: &UniqueEcoVec<T>) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<UniqueEcoVec<T>> for Vec<T> {
+    #[inline]
+    fn eq(&self, other: &UniqueEcoVec<T>) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl<T: Ord> Ord for UniqueEcoVec<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T: PartialOrd> PartialOrd for UniqueEcoVec<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_slice().partial_cmp(other.as_slice())
     }
 }
 
@@ -687,5 +962,52 @@ impl<T: Hash> Hash for UniqueEcoVec<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde {
+    use super::UniqueEcoVec;
+    use core::{fmt, marker::PhantomData};
+    use serde::de::{Deserializer, Visitor};
+
+    impl<T: serde::Serialize> serde::Serialize for UniqueEcoVec<T> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            self.as_slice().serialize(serializer)
+        }
+    }
+
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for UniqueEcoVec<T> {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(EcoVecVisitor(PhantomData))
+        }
+    }
+
+    struct EcoVecVisitor<T>(PhantomData<T>);
+
+    impl<'a, T: serde::Deserialize<'a>> Visitor<'a> for EcoVecVisitor<T> {
+        type Value = UniqueEcoVec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'a>,
+        {
+            let len = seq.size_hint().unwrap_or(0);
+            let mut values = UniqueEcoVec::with_capacity(len);
+            while let Some(value) = seq.next_element()? {
+                values.push(value)
+            }
+            Ok(values)
+        }
     }
 }
